@@ -98,6 +98,21 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'Prompt is required' });
   }
+  if (prompt.length > 20000) {
+    return res.status(413).json({ error: 'Prompt is too long' });
+  }
+  if (
+    !Array.isArray(history) ||
+    history.length > 50 ||
+    history.some((message: any) =>
+      !message ||
+      typeof message !== 'object' ||
+      (message.text !== undefined && typeof message.text !== 'string') ||
+      (message.content !== undefined && typeof message.content !== 'string')
+    )
+  ) {
+    return res.status(400).json({ error: 'History must be an array of valid messages' });
+  }
 
   // Set SSE headers for streaming with zero buffering
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -181,6 +196,12 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
 // API Route 2: Strict JSON array for Active Recall quizzes with full KaTeX support using GPT OSS 20B
 app.post('/api/quiz', aiLimiter, async (req: Request, res: Response) => {
   const { topic = 'General Knowledge and Science', count = 4 } = req.body;
+  if (typeof topic !== 'string' || topic.length > 200) {
+    return res.status(400).json({ error: 'Topic must be a string of at most 200 characters' });
+  }
+  if (!Number.isInteger(count) || count < 1 || count > 10) {
+    return res.status(400).json({ error: 'Count must be an integer from 1 to 10' });
+  }
 
   const prompt = `Generate exactly ${count} active recall multiple-choice quiz questions on the topic: "${topic}".
 Output MUST be a strict JSON object with a "questions" key containing an array of objects.
@@ -526,7 +547,7 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve('dist'))) {
     app.use(express.static(path.resolve('dist')));
-    app.get('*', (_req: Request, res: Response) => {
+    app.get('/*splat', (_req: Request, res: Response) => {
       res.sendFile(path.resolve('dist', 'index.html'));
     });
   } else {

@@ -27,6 +27,7 @@ import {
 import { getDatabase, ref, onValue, set, onDisconnect } from 'firebase/database';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { UserProfile, RoomMember, Room } from '../types';
+import { generateRoomCode } from '../utils/secureId';
 
 // 1. Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
@@ -169,6 +170,7 @@ export async function getOrCreateUserProfile(fbUser: FirebaseUser): Promise<User
       const snap = await getDoc(userRef);
       if (snap.exists()) {
         const data = snap.data();
+        const todayStr = new Date().toISOString().split('T')[0];
         return {
           id: fbUser.uid,
           name: data.name || fbUser.displayName || 'Focus Scholar',
@@ -181,7 +183,7 @@ export async function getOrCreateUserProfile(fbUser: FirebaseUser): Promise<User
           freezeTickets: data.freezeTickets ?? 2,
           totalFocusHours: data.totalHours ?? 0,
           dailyGoalHours: data.dailyGoalHours ?? 4,
-          todayMinutes: data.todayMinutes ?? 0,
+          todayMinutes: data.lastFocusDate === todayStr ? (data.todayMinutes ?? 0) : 0,
           createdAt: data.createdAt || new Date().toISOString()
         };
       } else {
@@ -261,6 +263,7 @@ export function subscribeUserProfile(uid: string, onUpdate: (user: UserProfile) 
   return onSnapshot(userRef, (snap) => {
     if (snap.exists()) {
       const data = snap.data();
+      const todayStr = new Date().toISOString().split('T')[0];
       onUpdate({
         id: uid,
         name: data.name || 'Focus Scholar',
@@ -273,7 +276,7 @@ export function subscribeUserProfile(uid: string, onUpdate: (user: UserProfile) 
         freezeTickets: data.freezeTickets || 2,
         totalFocusHours: data.totalHours || 0,
         dailyGoalHours: data.dailyGoalHours || 4,
-        todayMinutes: data.todayMinutes || 0,
+        todayMinutes: data.lastFocusDate === todayStr ? (data.todayMinutes || 0) : 0,
         createdAt: data.createdAt || new Date().toISOString()
       });
     }
@@ -315,7 +318,7 @@ export async function logFocusSession(
       const data = snap.data();
       currentTotalHours = data.totalHours || 0;
       currentStreak = data.currentStreak || 0;
-      currentTodayMinutes = data.todayMinutes || 0;
+      currentTodayMinutes = data.lastFocusDate === todayStr ? (data.todayMinutes || 0) : 0;
     }
 
     const newTotalHours = Math.round((currentTotalHours + hoursAdded) * 10) / 10;
@@ -332,6 +335,7 @@ export async function logFocusSession(
     await updateDoc(userRef, {
       totalHours: newTotalHours,
       todayMinutes: newTodayMinutes,
+      lastFocusDate: todayStr,
       currentStreak: newStreak,
       updatedAt: new Date().toISOString()
     });
@@ -726,7 +730,7 @@ export async function createSanctuaryRoom(
   name: string,
   isPrivate: boolean
 ): Promise<Room> {
-  const code = 'ZEN-' + Math.random().toString(36).substring(2, 6).toUpperCase();
+  const code = generateRoomCode();
   const newRoom: Room = {
     id: `room_${code}`,
     name,
@@ -744,6 +748,7 @@ export async function createSanctuaryRoom(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `rooms/${newRoom.id}`, false);
+    throw err;
   }
 
   return newRoom;
@@ -758,15 +763,7 @@ export async function findRoomByCode(code: string): Promise<Room | null> {
   } catch {
     // Check fallback
   }
-
-  return {
-    id: `room_${code.toUpperCase()}`,
-    name: `Sanctuary [${code.toUpperCase()}]`,
-    code: code.toUpperCase(),
-    isPrivate: true,
-    memberCount: 1,
-    description: 'Private focus enclave.'
-  };
+  return null;
 }
 
 // 12. 7-Day Routine / Habit Matrix Firestore Integration

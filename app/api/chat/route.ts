@@ -17,11 +17,26 @@ export async function POST(req: Request) {
   try {
     const { prompt, history = [] } = await req.json();
 
-    if (!prompt) {
+    if (!prompt || typeof prompt !== 'string') {
       return Response.json({ error: 'Prompt is required' }, { status: 400 });
     }
+    if (prompt.length > 20000) {
+      return Response.json({ error: 'Prompt is too long' }, { status: 413 });
+    }
+    if (
+      !Array.isArray(history) ||
+      history.length > 50 ||
+      history.some((message) =>
+        !message ||
+        typeof message !== 'object' ||
+        (message.text !== undefined && typeof message.text !== 'string') ||
+        (message.content !== undefined && typeof message.content !== 'string')
+      )
+    ) {
+      return Response.json({ error: 'History must be an array of valid messages' }, { status: 400 });
+    }
 
-    const formattedHistory = history.map((msg: any) => ({
+    const formattedHistory = history.map((msg: { role?: string; text?: string; content?: string }) => ({
       role: msg.role === 'assistant' ? 'assistant' : 'user',
       content: msg.text || msg.content || ''
     }));

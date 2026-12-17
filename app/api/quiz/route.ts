@@ -7,6 +7,12 @@ const groq = new Groq({
 export async function POST(req: Request) {
   try {
     const { topic = 'General Science', count = 3 } = await req.json();
+    if (typeof topic !== 'string' || topic.length > 200) {
+      return Response.json({ error: 'Invalid topic' }, { status: 400 });
+    }
+    if (!Number.isInteger(count) || count < 1 || count > 10) {
+      return Response.json({ error: 'Count must be an integer from 1 to 10' }, { status: 400 });
+    }
 
     const prompt = `Generate exactly ${count} active recall quiz questions on the topic: "${topic}".
 Output MUST be a strict JSON object with a "questions" key containing an array of objects.

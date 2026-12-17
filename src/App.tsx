@@ -465,7 +465,15 @@ export const App: React.FC = () => {
     if (auth.currentUser) {
       setZenModePresence(auth.currentUser.uid, false, activeRoom.id, user.name, user.avatarId);
     }
-    const elapsedMinutes = Math.max(1, initialMinutes - timerMinutes);
+    const remainingSeconds = timerMinutes * 60 + timerSeconds;
+    const elapsedSeconds = Math.max(0, initialMinutes * 60 - remainingSeconds);
+    const elapsedMinutes = elapsedSeconds >= 60 ? Math.ceil(elapsedSeconds / 60) : 0;
+    if (elapsedMinutes === 0) {
+      setTimerMinutes(initialMinutes);
+      setTimerSeconds(0);
+      triggerToast('Start the timer before finishing a focus session.');
+      return;
+    }
     const res = await logFocusSession(elapsedMinutes, phaseLabel);
     setTimerMinutes(initialMinutes);
     setTimerSeconds(0);
@@ -478,9 +486,14 @@ export const App: React.FC = () => {
 
   // Create Private Room Flow (Firestore Real-time)
   const handleCreateRoom = async () => {
-    const newRoom = await createSanctuaryRoom('Private Sanctuary', true);
-    setActiveRoom(newRoom);
-    triggerToast(`Room Created: ${newRoom.code}. Share code to study together.`);
+    try {
+      const newRoom = await createSanctuaryRoom('Private Sanctuary', true);
+      setActiveRoom(newRoom);
+      triggerToast(`Room Created: ${newRoom.code}. Share code to study together.`);
+    } catch (err) {
+      console.error('Failed to create study room:', err);
+      triggerToast('Unable to create a room. Please try again.');
+    }
   };
 
   // Join Room Flow (Firestore Real-time)

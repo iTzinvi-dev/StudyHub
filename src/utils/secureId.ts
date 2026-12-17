@@ -41,6 +41,10 @@ export function generateSessionId(): string {
   return 'sess_' + secureRandomString(10);
 }
 
+export function generateRoomCode(): string {
+  return 'ZEN-' + secureRandomString(4).toUpperCase();
+}
+
 /**
  * Generate a secure generic ID with a prefix.
  */
