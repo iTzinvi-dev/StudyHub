@@ -22,12 +22,15 @@ import {
   query,
   where,
   orderBy,
-  limit
+  limit,
+  deleteField,
+  serverTimestamp
 } from 'firebase/firestore';
 import { getDatabase, ref, onValue, set, onDisconnect } from 'firebase/database';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { UserProfile, RoomMember, Room } from '../types';
 import { generateRoomCode } from '../utils/secureId';
+import { addDays, localDateStr, nextFocusStats, streakIsBroken } from '../utils/dates';
 
 // 1. Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
@@ -127,6 +130,66 @@ export async function testFirebaseConnection() {
   }
 }
 
+function frozenDayList(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.keys(value as Record<string, unknown>);
+}
+
+function mapUserProfile(uid: string, data: Record<string, unknown>, fbUser?: { displayName?: string | null }): UserProfile {
+  const todayStr = localDateStr();
+  const sameDay = data.lastFocusDate === todayStr;
+  const freezeTickets = typeof data.freezeTickets === 'number' ? data.freezeTickets : 2;
+  return {
+    id: uid,
+    name: (typeof data.name === 'string' && data.name) || fbUser?.displayName || 'Focus Scholar',
+    username: (typeof data.username === 'string' && data.username)
+      || (fbUser?.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : 'scholar_' + uid.slice(0, 5)),
+    bio: typeof data.bio === 'string' ? data.bio : 'Deliberate 4-hour cognitive craft in the sanctuary.',
+    gender: (data.gender as UserProfile['gender']) || 'non-binary',
+    avatarId: (data.defaultAvatar as UserProfile['avatarId']) || (data.avatarId as UserProfile['avatarId']) || 'boy1',
+    status: (typeof data.currentStatus === 'string' && data.currentStatus) || '[Studying]',
+    streak: typeof data.currentStreak === 'number' ? data.currentStreak : 0,
+    freezeTickets,
+    totalFocusHours: typeof data.totalHours === 'number' ? data.totalHours : 0,
+    dailyGoalHours: typeof data.dailyGoalHours === 'number' && data.dailyGoalHours > 0 ? data.dailyGoalHours : 4,
+    todayMinutes: sameDay && typeof data.todayMinutes === 'number' ? data.todayMinutes : 0,
+    createdAt: typeof data.createdAt === 'string' ? data.createdAt : new Date().toISOString(),
+    lastFocusDate: typeof data.lastFocusDate === 'string' ? data.lastFocusDate : undefined,
+    lastStreakDate: typeof data.lastStreakDate === 'string' ? data.lastStreakDate : undefined,
+    frozenDays: frozenDayList(data.frozenDays)
+  };
+}
+
+const streakMigrations = new Set<string>();
+
+async function repairStreakState(uid: string, data: Record<string, unknown>): Promise<void> {
+  if (streakMigrations.has(uid)) return;
+  const today = localDateStr();
+  const frozen = frozenDayList(data.frozenDays);
+  const streak = typeof data.currentStreak === 'number' ? data.currentStreak : 0;
+  const lastStreakDate = typeof data.lastStreakDate === 'string' ? data.lastStreakDate : undefined;
+  const lastFocusDate = typeof data.lastFocusDate === 'string' ? data.lastFocusDate : undefined;
+  const anchor = lastStreakDate || lastFocusDate;
+  const broken = streak > 0 && !!anchor && streakIsBroken(anchor, today, frozen);
+  const needsAnchor = streak > 0 && !lastStreakDate && !!lastFocusDate && !broken;
+  if (!broken && !needsAnchor && !data.email) return;
+
+  streakMigrations.add(uid);
+  try {
+    const patch: Record<string, unknown> = { updatedAt: new Date().toISOString() };
+    if (data.email) patch.email = deleteField();
+    if (broken) patch.currentStreak = 0;
+    if (needsAnchor && lastFocusDate) {
+      patch.lastStreakDate = lastFocusDate === today ? addDays(today, -1) : lastFocusDate;
+    }
+    await updateDoc(doc(db, 'users', uid), patch);
+  } catch (error) {
+    console.warn('Streak repair notice:', error);
+  } finally {
+    streakMigrations.delete(uid);
+  }
+}
+
 // 7. Google Sign-In & Profile Sync with Race-Condition Guard
 const inFlightProfileCreations = new Map<string, Promise<UserProfile>>();
 
@@ -170,29 +233,14 @@ export async function getOrCreateUserProfile(fbUser: FirebaseUser): Promise<User
       const snap = await getDoc(userRef);
       if (snap.exists()) {
         const data = snap.data();
-        const todayStr = new Date().toISOString().split('T')[0];
-        return {
-          id: fbUser.uid,
-          name: data.name || fbUser.displayName || 'Focus Scholar',
-          username: data.username || (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : 'scholar_' + fbUser.uid.slice(0, 5)),
-          bio: data.bio || 'Deliberate 4-hour cognitive craft in the sanctuary.',
-          gender: data.gender || 'non-binary',
-          avatarId: data.defaultAvatar || data.avatarId || 'boy1',
-          status: data.currentStatus || '[Studying]',
-          streak: data.currentStreak ?? 0,
-          freezeTickets: data.freezeTickets ?? 2,
-          totalFocusHours: data.totalHours ?? 0,
-          dailyGoalHours: data.dailyGoalHours ?? 4,
-          todayMinutes: data.lastFocusDate === todayStr ? (data.todayMinutes ?? 0) : 0,
-          createdAt: data.createdAt || new Date().toISOString()
-        };
+        await repairStreakState(fbUser.uid, data);
+        const fresh = await getDoc(userRef);
+        return mapUserProfile(fbUser.uid, (fresh.exists() ? fresh.data() : data) as Record<string, unknown>, fbUser);
       } else {
-        // First login: create document with the required default fields
         const newProfileDoc = {
           uid: fbUser.uid,
-          name: fbUser.displayName || 'Focus Scholar',
-          username: fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : 'scholar_' + fbUser.uid.slice(0, 5),
-          email: fbUser.email || '',
+          name: (fbUser.displayName || 'Focus Scholar').slice(0, 80),
+          username: (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : 'scholar_' + fbUser.uid.slice(0, 5)).slice(0, 40),
           defaultAvatar: 'boy1',
           bio: 'Deliberate 4-hour cognitive craft in the sanctuary.',
           currentStatus: '[Studying]',
@@ -206,21 +254,7 @@ export async function getOrCreateUserProfile(fbUser: FirebaseUser): Promise<User
           updatedAt: new Date().toISOString()
         };
         await setDoc(userRef, newProfileDoc);
-        return {
-          id: fbUser.uid,
-          name: newProfileDoc.name,
-          username: newProfileDoc.username,
-          bio: newProfileDoc.bio,
-          gender: 'non-binary',
-          avatarId: 'boy1',
-          status: newProfileDoc.currentStatus,
-          streak: 0,
-          freezeTickets: 2,
-          totalFocusHours: 0,
-          dailyGoalHours: 4,
-          todayMinutes: 0,
-          createdAt: newProfileDoc.createdAt
-        };
+        return mapUserProfile(fbUser.uid, newProfileDoc, fbUser);
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `users/${fbUser.uid}`, false);
@@ -240,16 +274,14 @@ export async function updateUserInFirestore(uid: string, updates: Partial<UserPr
   const userRef = doc(db, 'users', uid);
   try {
     await updateDoc(userRef, {
-      ...(updates.name ? { name: updates.name } : {}),
-      ...(updates.username ? { username: updates.username } : {}),
-      ...(updates.bio ? { bio: updates.bio } : {}),
-      ...(updates.gender ? { gender: updates.gender } : {}),
-      ...(updates.status ? { currentStatus: updates.status } : {}),
-      ...(updates.avatarId ? { defaultAvatar: updates.avatarId } : {}),
-      ...(updates.totalFocusHours !== undefined ? { totalHours: updates.totalFocusHours } : {}),
-      ...(updates.streak !== undefined ? { currentStreak: updates.streak } : {}),
-      ...(updates.todayMinutes !== undefined ? { todayMinutes: updates.todayMinutes } : {}),
-      ...(updates.freezeTickets !== undefined ? { freezeTickets: updates.freezeTickets } : {}),
+      name: (updates.name?.trim() || 'Focus Scholar').slice(0, 80),
+      username: (updates.username?.trim() || 'scholar').slice(0, 40),
+      bio: (updates.bio ?? '').slice(0, 500),
+      gender: updates.gender || 'non-binary',
+      currentStatus: (updates.status?.trim() || '[Studying]').slice(0, 80),
+      defaultAvatar: updates.avatarId || 'boy1',
+      ...(typeof updates.dailyGoalHours === 'number' ? { dailyGoalHours: updates.dailyGoalHours } : {}),
+      email: deleteField(),
       updatedAt: new Date().toISOString()
     });
   } catch (error) {
@@ -263,22 +295,8 @@ export function subscribeUserProfile(uid: string, onUpdate: (user: UserProfile) 
   return onSnapshot(userRef, (snap) => {
     if (snap.exists()) {
       const data = snap.data();
-      const todayStr = new Date().toISOString().split('T')[0];
-      onUpdate({
-        id: uid,
-        name: data.name || 'Focus Scholar',
-        username: data.username || 'focus_soul',
-        bio: data.bio || '',
-        gender: data.gender || 'non-binary',
-        avatarId: data.defaultAvatar || 'boy1',
-        status: data.currentStatus || '[Studying]',
-        streak: data.currentStreak || 0,
-        freezeTickets: data.freezeTickets || 2,
-        totalFocusHours: data.totalHours || 0,
-        dailyGoalHours: data.dailyGoalHours || 4,
-        todayMinutes: data.lastFocusDate === todayStr ? (data.todayMinutes || 0) : 0,
-        createdAt: data.createdAt || new Date().toISOString()
-      });
+      void repairStreakState(uid, data);
+      onUpdate(mapUserProfile(uid, data));
     }
   }, (err) => {
     handleFirestoreError(err, OperationType.GET, `users/${uid}`, false);
@@ -295,52 +313,43 @@ export async function logFocusSession(
   const sessionCol = collection(db, 'users', userId, 'sessions');
 
   try {
-    const todayStr = new Date().toISOString().split('T')[0];
-    const hoursAdded = Math.round((sessionMinutes / 60) * 100) / 100;
+    const snap = await getDoc(userRef);
+    const data = snap.exists() ? snap.data() : {};
+    const profile = mapUserProfile(userId, data);
+    const boundedMinutes = Math.min(300, Math.max(1, Math.round(sessionMinutes)));
+    const next = nextFocusStats({
+      totalHours: profile.totalFocusHours,
+      streak: profile.streak,
+      todayMinutes: profile.todayMinutes,
+      lastFocusDate: profile.lastFocusDate,
+      lastStreakDate: profile.lastStreakDate,
+      frozenDays: profile.frozenDays,
+      sessionMinutes: boundedMinutes
+    });
 
-    // 1. Add session record
     await addDoc(sessionCol, {
       userId,
-      minutes: sessionMinutes,
-      hours: hoursAdded,
-      date: todayStr,
-      phase,
+      minutes: boundedMinutes,
+      hours: next.hoursAdded,
+      date: next.lastFocusDate,
+      phase: phase.slice(0, 80),
       createdAt: new Date().toISOString()
     });
 
-    // 2. Calculate streak & target
-    const snap = await getDoc(userRef);
-    let currentTotalHours = 0;
-    let currentStreak = 0;
-    let currentTodayMinutes = 0;
-
-    if (snap.exists()) {
-      const data = snap.data();
-      currentTotalHours = data.totalHours || 0;
-      currentStreak = data.currentStreak || 0;
-      currentTodayMinutes = data.lastFocusDate === todayStr ? (data.todayMinutes || 0) : 0;
-    }
-
-    const newTotalHours = Math.round((currentTotalHours + hoursAdded) * 10) / 10;
-    const newTodayMinutes = currentTodayMinutes + sessionMinutes;
-
-    // Increment currentStreak if 4-hour daily target (240 minutes) is met
-    let newStreak = currentStreak;
-    let targetMet = false;
-    if (newTodayMinutes >= 240 && currentTodayMinutes < 240) {
-      newStreak = currentStreak + 1;
-      targetMet = true;
-    }
-
+    const streakUp = next.streak > profile.streak;
     await updateDoc(userRef, {
-      totalHours: newTotalHours,
-      todayMinutes: newTodayMinutes,
-      lastFocusDate: todayStr,
-      currentStreak: newStreak,
+      totalHours: next.totalHours,
+      todayMinutes: next.todayMinutes,
+      lastFocusDate: next.lastFocusDate,
+      currentStreak: next.streak,
+      ...(next.targetMet ? { lastStreakDate: next.lastStreakDate } : {}),
+      statsUpdatedAt: serverTimestamp(),
+      ...(streakUp ? { streakUpdatedAt: serverTimestamp() } : {}),
       updatedAt: new Date().toISOString()
     });
+    invalidateUserStats(userId);
 
-    return { newTotalHours, newStreak, targetMet };
+    return { newTotalHours: next.totalHours, newStreak: next.streak, targetMet: next.targetMet };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${userId}/sessions`, false);
     throw error;
@@ -394,21 +403,27 @@ export function subscribeUserSessions(
   });
 }
 
-// In-memory cache for user stats to power avatar hover-cards with zero lag
-const userStatsCache = new Map<string, { streak: number; totalHours: number; todayMinutes: number }>();
+const STATS_TTL_MS = 60_000;
+const userStatsCache = new Map<string, { at: number; streak: number; totalHours: number; todayMinutes: number }>();
+
+export function invalidateUserStats(userId: string): void {
+  userStatsCache.delete(userId);
+}
 
 export async function fetchUserStats(userId: string): Promise<{ streak: number; totalHours: number; todayMinutes: number }> {
-  if (userStatsCache.has(userId)) {
-    return userStatsCache.get(userId)!;
+  const cached = userStatsCache.get(userId);
+  if (cached && Date.now() - cached.at < STATS_TTL_MS) {
+    return cached;
   }
   try {
     const snap = await getDoc(doc(db, 'users', userId));
     if (snap.exists()) {
-      const data = snap.data();
+      const profile = mapUserProfile(userId, snap.data());
       const stats = {
-        streak: data.currentStreak || 0,
-        totalHours: Math.round((data.totalHours || 0) * 10) / 10,
-        todayMinutes: data.todayMinutes || 0
+        at: Date.now(),
+        streak: profile.streak,
+        totalHours: Math.round(profile.totalFocusHours * 10) / 10,
+        todayMinutes: profile.todayMinutes
       };
       userStatsCache.set(userId, stats);
       return stats;
@@ -419,33 +434,57 @@ export async function fetchUserStats(userId: string): Promise<{ streak: number; 
   return { streak: 0, totalHours: 0, todayMinutes: 0 };
 }
 
+export async function consumeFreezeTicket(uid: string): Promise<void> {
+  const userRef = doc(db, 'users', uid);
+  const snap = await getDoc(userRef);
+  if (!snap.exists()) throw new Error('Profile not found');
+  const data = snap.data();
+  const tickets = typeof data.freezeTickets === 'number' ? data.freezeTickets : 2;
+  if (tickets <= 0) throw new Error('No freeze tickets left');
+  const today = localDateStr();
+  const frozen = frozenDayList(data.frozenDays);
+  if (frozen.includes(today)) return;
+  await updateDoc(userRef, {
+    freezeTickets: tickets - 1,
+    frozenDays: { ...(data.frozenDays && typeof data.frozenDays === 'object' ? data.frozenDays : {}), [today]: true },
+    updatedAt: new Date().toISOString()
+  });
+}
+
 // 9. Realtime Database Presence Engine using onDisconnect() & VisibilityState
+async function syncDisconnectPresence(uid: string, name: string, roomId: string) {
+  if (!rtdb || !auth.currentUser || auth.currentUser.uid !== uid) return;
+  try {
+    const userStatusRef = ref(rtdb, `/presence/${uid}`);
+    await onDisconnect(userStatusRef).set({
+      uid,
+      name,
+      state: 'offline',
+      status: '[AFK / Away]',
+      isAfk: true,
+      roomId,
+      lastChanged: Date.now()
+    });
+  } catch {
+    // RTDB is optional. Firestore presence is the roster.
+  }
+}
+
 export async function setupRealtimePresence(
   uid: string,
   name: string,
   avatarId: string,
   roomId: string = 'public_lounge'
-) {
-  // A. Realtime Database onDisconnect() Hook
-  if (rtdb) {
+): Promise<() => void> {
+  let unsubConnected: (() => void) | null = null;
+  if (rtdb && auth.currentUser && auth.currentUser.uid === uid) {
     try {
       const connectedRef = ref(rtdb, '.info/connected');
       const userStatusRef = ref(rtdb, `/presence/${uid}`);
 
-      onValue(connectedRef, (snapshot) => {
+      unsubConnected = onValue(connectedRef, (snapshot) => {
         if (snapshot.val() === true) {
-          // When client disconnects (tab closed, window closed, connection lost):
-          onDisconnect(userStatusRef).set({
-            uid,
-            name,
-            state: 'offline',
-            status: '[AFK / Away]',
-            isAfk: true,
-            roomId,
-            lastChanged: Date.now()
-          });
-
-          // Set online state when connected
+          void syncDisconnectPresence(uid, name, roomId);
           set(userStatusRef, {
             uid,
             name,
@@ -467,7 +506,7 @@ export async function setupRealtimePresence(
     const presenceRef = doc(db, 'presence', uid);
     await setDoc(presenceRef, {
       uid,
-      name,
+      name: name.slice(0, 80),
       avatarId,
       status: '[Studying]',
       isAfk: false,
@@ -477,6 +516,10 @@ export async function setupRealtimePresence(
   } catch (err) {
     console.warn('Firestore initial presence set notice:', err);
   }
+
+  return () => {
+    if (unsubConnected) unsubConnected();
+  };
 }
 
 // Update presence dynamically when visibility changes (active -> [Studying], hidden/blurred -> [AFK / Away])
@@ -529,7 +572,7 @@ export async function updatePresence(
     const presenceRef = doc(db, 'presence', uid);
     await setDoc(presenceRef, {
       uid,
-      name: name || auth.currentUser?.displayName || 'Focus Scholar',
+      name: (name || auth.currentUser?.displayName || 'Focus Scholar').slice(0, 80),
       avatarId: avatarId || 'boy1',
       status: isAfk ? '[AFK / Away]' : (status || '[Studying]'),
       isAfk,
@@ -544,19 +587,20 @@ export async function updatePresence(
     console.warn('Firestore presence update notice:', err);
   }
 
-  // 2. Update Realtime Database presence node
-  if (rtdb) {
+  if (rtdb && auth.currentUser && auth.currentUser.uid === uid) {
     try {
       const userStatusRef = ref(rtdb, `/presence/${uid}`);
+      const displayName = name || auth.currentUser.displayName || 'Focus Scholar';
       set(userStatusRef, {
         uid,
-        name: name || auth.currentUser?.displayName || 'Focus Scholar',
+        name: displayName,
         state: isAfk ? 'away' : 'online',
         status: isAfk ? '[AFK / Away]' : status,
         isAfk,
         roomId,
         lastChanged: Date.now()
       });
+      void syncDisconnectPresence(uid, displayName, roomId);
     } catch {
       // Optional RTDB
     }
@@ -570,7 +614,7 @@ export function subscribeRoomPresence(
   myUid?: string
 ): () => void {
   const presenceCol = collection(db, 'presence');
-  const q = query(presenceCol, limit(100));
+  const q = query(presenceCol, where('roomId', '==', roomId), limit(100));
 
   return onSnapshot(q, (snapshot) => {
     const list: RoomMember[] = [];
@@ -598,7 +642,7 @@ export function subscribeRoomPresence(
           avatarId: (data.avatarId || 'boy1') as any,
           status: data.isAfk ? '[AFK / Away]' : (data.status || '[Studying]'),
           isAfk: !!data.isAfk,
-          focusMinutesToday: typeof data.todayMinutes === 'number' ? data.todayMinutes : (data.isAfk ? 0 : 120),
+          focusMinutesToday: typeof data.todayMinutes === 'number' ? data.todayMinutes : 0,
           isSelf: data.uid === currentUid,
           streak: typeof data.streak === 'number' ? data.streak : undefined,
           totalHours: typeof data.totalFocusHours === 'number' ? data.totalFocusHours : undefined,
@@ -619,7 +663,7 @@ export function subscribeZenModePresence(
   onMembersUpdate: (members: RoomMember[]) => void
 ): () => void {
   const presenceCol = collection(db, 'presence');
-  const q = query(presenceCol, limit(50));
+  const q = query(presenceCol, where('inZenMode', '==', true), limit(50));
 
   return onSnapshot(
     q,
@@ -640,7 +684,7 @@ export function subscribeZenModePresence(
             avatarId: (data.avatarId || 'boy1') as any,
             status: '[In Zen Mode]',
             isAfk: false,
-            focusMinutesToday: 180,
+            focusMinutesToday: typeof data.todayMinutes === 'number' ? data.todayMinutes : 0,
             isSelf: (data.uid || d.id) === currentUid
           });
         }
@@ -669,7 +713,7 @@ export async function setZenModePresence(
       presenceRef,
       {
         uid,
-        name: name || auth.currentUser?.displayName || 'Focus Scholar',
+        name: (name || auth.currentUser?.displayName || 'Focus Scholar').slice(0, 80),
         avatarId: avatarId || 'boy1',
         inZenMode: inZen,
         status: inZen ? '[In Zen Mode]' : '[Studying]',
@@ -687,6 +731,7 @@ export async function setZenModePresence(
 // 10. Real-time Leaderboard Data (Real users from Firestore)
 export function subscribeLeaderboard(
   onUpdate: (users: Array<{
+    id: string;
     rank: number;
     name: string;
     username: string;
@@ -708,6 +753,7 @@ export function subscribeLeaderboard(
     snapshot.forEach((doc) => {
       const d = doc.data();
       list.push({
+        id: doc.id,
         rank: rank++,
         name: d.name || 'Sanctuary Scholar',
         username: d.username || (d.name ? d.name.toLowerCase().replace(/\s+/g, '_') : 'scholar_' + doc.id.slice(0, 4)),
@@ -730,6 +776,9 @@ export async function createSanctuaryRoom(
   name: string,
   isPrivate: boolean
 ): Promise<Room> {
+  if (!auth.currentUser) {
+    throw new Error('Sign in to create a room');
+  }
   const code = generateRoomCode();
   const newRoom: Room = {
     id: `room_${code}`,
@@ -743,7 +792,7 @@ export async function createSanctuaryRoom(
   try {
     await setDoc(doc(db, 'rooms', newRoom.id), {
       ...newRoom,
-      createdBy: auth.currentUser?.uid || 'guest',
+      createdBy: auth.currentUser.uid,
       createdAt: new Date().toISOString()
     });
   } catch (err) {
@@ -843,7 +892,7 @@ export async function saveHabitToFirestore(
     await setDoc(
       habitRef,
       {
-        habitName: habit.habitName.trim(),
+        habitName: habit.habitName.trim().slice(0, 80) || 'Routine',
         completedDates: habit.completedDates,
         targetValue: typeof habit.targetValue === 'number' && habit.targetValue > 0 ? habit.targetValue : 30,
         targetUnit: habit.targetUnit || 'mins',

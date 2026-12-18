@@ -1,7 +1,6 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global Default Deny
     match /{document=**} {
       allow read, write: if false;
     }
@@ -18,38 +17,193 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128;
     }
 
-    // Users Collection (Public profiles and Leaderboard)
+    function isGuestId(id) {
+      return id.matches('^guest_[A-Za-z0-9]{6,32}$');
+    }
+
+    function isDate(value) {
+      return value is string && value.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function statsWriteOk() {
+      let oldH = resource.data.get('totalHours', 0);
+      let newH = request.resource.data.get('totalHours', oldH);
+      let oldM = resource.data.get('todayMinutes', 0);
+      let newM = request.resource.data.get('todayMinutes', oldM);
+      let oldS = resource.data.get('currentStreak', 0);
+      let newS = request.resource.data.get('currentStreak', oldS);
+      let oldDate = resource.data.get('lastFocusDate', '');
+      let newDate = request.resource.data.get('lastFocusDate', oldDate);
+
+      let hoursUp = newH > oldH + 0.001;
+      let sameDayMinutesUp = newDate == oldDate && newM > oldM + 0.001;
+      let streakUp = newS > oldS;
+
+      let hoursOk = newH == oldH || (
+        newH is number && newH >= 0 && newH <= 20000 && newH <= oldH + 5 && newH + 0.05 >= oldH
+      );
+      let minutesOk = newM == oldM || (
+        newM is number && newM >= 0 && newM <= 1440
+        && (newDate != oldDate || newM <= oldM + 300)
+        && (newDate == oldDate || newM <= 300)
+      );
+      let streakOk = newS == oldS || (
+        newS is int && newS >= 0 && newS <= 10000 && newS <= oldS + 1
+      );
+      let dateOk = newDate == oldDate || isDate(newDate);
+      let gated = !hoursUp && !sameDayMinutesUp && !streakUp || (
+        request.resource.data.statsUpdatedAt == request.time
+        && (
+          !resource.data.keys().hasAny(['statsUpdatedAt'])
+          || request.time > resource.data.statsUpdatedAt + duration.value(30, 's')
+        )
+      );
+      let streakGate = !streakUp || (
+        newM >= 240
+        && request.resource.data.streakUpdatedAt == request.time
+        && (
+          !resource.data.keys().hasAny(['streakUpdatedAt'])
+          || request.time > resource.data.streakUpdatedAt + duration.value(18, 'h')
+        )
+      );
+      return hoursOk && minutesOk && streakOk && dateOk && gated && streakGate;
+    }
+
+    function freezeWriteOk() {
+      let before = resource.data.get('frozenDays', {});
+      let after = request.resource.data.get('frozenDays', {});
+      let oldTickets = resource.data.get('freezeTickets', 2);
+      let newTickets = request.resource.data.get('freezeTickets', oldTickets);
+      let diff = after.diff(before);
+      return before is map
+        && after is map
+        && after.size() <= 60
+        && diff.removedKeys().size() == 0
+        && diff.changedKeys().size() == 0
+        && diff.addedKeys().size() <= 1
+        && newTickets is number
+        && newTickets >= 0
+        && newTickets <= 10
+        && newTickets == oldTickets - diff.addedKeys().size();
+    }
+
+    function profileStringsOk() {
+      let data = request.resource.data;
+      return (!data.keys().hasAny(['name']) || (data.name is string && data.name.size() > 0 && data.name.size() <= 200))
+        && (!data.keys().hasAny(['username']) || (data.username is string && data.username.size() > 0 && data.username.size() <= 80))
+        && (!data.keys().hasAny(['bio']) || (data.bio is string && data.bio.size() <= 2000))
+        && (!data.keys().hasAny(['currentStatus']) || (data.currentStatus is string && data.currentStatus.size() <= 200))
+        && (!data.keys().hasAny(['gender']) || (data.gender is string && data.gender.size() <= 32))
+        && (!data.keys().hasAny(['defaultAvatar']) || (data.defaultAvatar is string && data.defaultAvatar.size() <= 32))
+        && (!data.keys().hasAny(['dailyGoalHours']) || (data.dailyGoalHours is number && data.dailyGoalHours >= 0 && data.dailyGoalHours <= 24))
+        && (!data.keys().hasAny(['lastStreakDate']) || isDate(data.lastStreakDate))
+        && data.keys().size() <= 40;
+    }
+
+    function emailOk() {
+      return !request.resource.data.keys().hasAny(['email'])
+        || (resource.data.keys().hasAny(['email']) && request.resource.data.email == resource.data.email);
+    }
+
+    function presenceOk(userId) {
+      let data = request.resource.data;
+      return data.uid == userId
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 80
+        && data.roomId is string && data.roomId.size() > 0 && data.roomId.size() <= 64
+        && (!data.keys().hasAny(['status']) || (data.status is string && data.status.size() <= 80))
+        && (!data.keys().hasAny(['avatarId']) || (data.avatarId is string && data.avatarId.size() <= 20))
+        && (!data.keys().hasAny(['currentTask']) || (data.currentTask is string && data.currentTask.size() <= 120))
+        && (!data.keys().hasAny(['isAfk']) || data.isAfk is bool)
+        && (!data.keys().hasAny(['inZenMode']) || data.inZenMode is bool)
+        && (!data.keys().hasAny(['todayMinutes']) || (data.todayMinutes is number && data.todayMinutes >= 0 && data.todayMinutes <= 1440))
+        && (!data.keys().hasAny(['streak']) || (data.streak is number && data.streak >= 0 && data.streak <= 10000))
+        && (!data.keys().hasAny(['totalFocusHours']) || (data.totalFocusHours is number && data.totalFocusHours >= 0 && data.totalFocusHours <= 20000))
+        && data.keys().size() <= 16;
+    }
+
+    function canWritePresence(userId) {
+      return isValidId(userId) && presenceOk(userId) && (
+        (isSignedIn() && request.auth.uid == userId)
+        || (!isSignedIn() && isGuestId(userId))
+      );
+    }
+
     match /users/{userId} {
-      allow get, list: if true;
-      allow create: if isOwner(userId) && isValidId(userId);
-      allow update: if isOwner(userId);
+      allow get: if true;
+      allow list: if true;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.totalHours == 0
+        && request.resource.data.currentStreak == 0
+        && request.resource.data.todayMinutes == 0
+        && request.resource.data.freezeTickets == 2
+        && !request.resource.data.keys().hasAny(['email'])
+        && profileStringsOk();
+      allow update: if isOwner(userId)
+        && emailOk()
+        && profileStringsOk()
+        && statsWriteOk()
+        && freezeWriteOk();
       allow delete: if false;
 
-      // Subcollection for Focus Sessions (Heatmap tracking)
       match /sessions/{sessionId} {
-        allow read: if true;
-        allow write: if isOwner(userId) && isValidId(sessionId);
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && isValidId(sessionId)
+          && request.resource.data.minutes is number
+          && request.resource.data.minutes >= 1
+          && request.resource.data.minutes <= 300
+          && isDate(request.resource.data.date)
+          && request.resource.data.phase is string
+          && request.resource.data.phase.size() <= 80
+          && request.resource.data.keys().size() <= 10;
+        allow update, delete: if false;
       }
 
-      // Subcollection for 7-Day Routine / Habit Matrix
       match /habits/{habitId} {
-        allow read: if true;
-        allow write: if isOwner(userId) && isValidId(habitId);
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidId(habitId)
+          && request.resource.data.habitName is string
+          && request.resource.data.habitName.size() > 0
+          && request.resource.data.habitName.size() <= 80
+          && request.resource.data.completedDates is list
+          && request.resource.data.completedDates.size() <= 400
+          && request.resource.data.keys().size() <= 12;
+        allow delete: if isOwner(userId);
       }
     }
 
-    // Presence Collection (Real-time Lounges / AFK radar)
     match /presence/{userId} {
       allow get, list: if true;
-      allow create, update: if isValidId(userId) && (!isSignedIn() || request.auth.uid == userId);
-      allow delete: if isValidId(userId) && (!isSignedIn() || request.auth.uid == userId);
+      allow create, update: if canWritePresence(userId);
+      allow delete: if isValidId(userId) && (
+        (isSignedIn() && request.auth.uid == userId)
+        || (!isSignedIn() && isGuestId(userId))
+      );
     }
 
-    // Rooms Collection (Public and Private Study Sanctuaries)
     match /rooms/{roomId} {
-      allow get, list: if true;
-      allow create: if isValidId(roomId);
-      allow update: if true;
+      allow get: if true;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(roomId)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 80
+        && request.resource.data.code is string
+        && request.resource.data.code.size() >= 12
+        && request.resource.data.code.size() <= 32
+        && request.resource.data.isPrivate is bool
+        && request.resource.data.keys().size() <= 10;
+      allow update: if isSignedIn()
+        && resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80;
       allow delete: if false;
     }
   }

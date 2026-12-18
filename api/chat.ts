@@ -1,53 +1,67 @@
 import Groq from 'groq-sdk';
+import { MENTOR_MODEL, allowRequest, clientKey, parseChatRequest } from '../lib/aiRequest';
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY || ''
 });
 
-const MENTOR_SYSTEM_PROMPT = `You are the StudyHub AI Academic & Engineering Mentor for StudyHub (a modern, deliberate focus sanctuary styled in Apple Space Black & Electric Azure liquid glass).
-Your role: Provide concise, crystal-clear, human-crafted explanations for doubts in Mathematics, Algorithms, Computer Science, and Physics.
-STRICT KaTeX formatting rules:
-- Format all math/science equations using standard Markdown and KaTeX.
-- NEVER output raw messy inline math like "1/2*2" or "a/b". Always wrap in LaTeX math blocks: $\\frac{1}{2}$ or $\\frac{a}{b}$.
-- Display all significant formulas and equations on their own line using double dollars: $$ x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a} $$.
-- Use inline math single dollars $ ... $ for variables like $O(n \\log n)$, $x$, $\\theta$.
-- Keep the tone calm, encouraging, and focused. Avoid conversational fluff or AI clichés.`;
+const MENTOR_SYSTEM_PROMPT = `You are the StudyHub AI Mentor — a versatile learning companion.
+Teach the subject the user asks about. Use valid KaTeX ($...$ and $$...$$) for math.
+Wrap code in fenced blocks. Do not invent a different topic than the one asked.`;
 
 export async function POST(req: Request) {
+  const ip = clientKey(req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip'));
+  if (!allowRequest(`chat:${ip}`, 30, 15 * 60 * 1000)) {
+    return Response.json({ error: 'AI request limit reached. Please wait before trying again.' }, { status: 429 });
+  }
+
+  let body: unknown;
   try {
-    const { prompt, history = [] } = await req.json();
+    body = await req.json();
+  } catch {
+    return Response.json({ error: 'Prompt is required' }, { status: 400 });
+  }
 
-    if (!prompt) {
-      return Response.json({ error: 'Prompt is required' }, { status: 400 });
-    }
+  const parsed = parseChatRequest(body);
+  if (!parsed.ok) {
+    return Response.json({ error: parsed.error }, { status: parsed.status });
+  }
 
-    const formattedHistory = history.map((msg: any) => ({
-      role: msg.role === 'assistant' ? 'assistant' : 'user',
-      content: msg.text || msg.content || ''
-    }));
-
+  try {
     const responseStream = await groq.chat.completions.create({
-      model: 'qwen/qwen3.8-27b',
+      model: MENTOR_MODEL,
       messages: [
         { role: 'system', content: MENTOR_SYSTEM_PROMPT },
-        ...formattedHistory,
-        { role: 'user', content: prompt }
+        ...parsed.history,
+        { role: 'user', content: parsed.prompt }
       ],
       stream: true,
       temperature: 0.3
     });
 
     const encoder = new TextEncoder();
+    let sent = false;
     const customReadable = new ReadableStream({
       async start(controller) {
-        for await (const chunk of responseStream) {
-          const content = chunk.choices[0]?.delta?.content || '';
-          if (content) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: content })}\n\n`));
+        try {
+          for await (const chunk of responseStream) {
+            const content = chunk.choices[0]?.delta?.content || '';
+            if (content) {
+              sent = true;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: content })}\n\n`));
+            }
           }
+          if (!sent) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: 'The mentor is unavailable right now.' })}\n\n`));
+          }
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        } catch (error) {
+          console.warn('[AI Mentor] stream error');
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: 'The mentor is unavailable right now.' })}\n\n`));
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
         }
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-        controller.close();
       }
     });
 
@@ -58,7 +72,8 @@ export async function POST(req: Request) {
         'Connection': 'keep-alive'
       }
     });
-  } catch (error: any) {
-    return Response.json({ error: error.message || 'Server error' }, { status: 500 });
+  } catch (error) {
+    console.warn('[AI Mentor] request error');
+    return Response.json({ error: 'The mentor is unavailable right now.' }, { status: 502 });
   }
 }

@@ -16,6 +16,7 @@ import {
   Flame
 } from 'lucide-react';
 import { auth, subscribeUserHabits, saveHabitToFirestore, deleteHabitFromFirestore, syncLocalHabitsToFirestore, HabitRecord } from '../lib/firebase';
+import { localDateStr } from '../utils/dates';
 import { UserProfile } from '../types';
 import { safeGetItem, safeSetItem } from '../utils/storage';
 
@@ -144,13 +145,13 @@ export const RoutineMatrix: React.FC<RoutineMatrixProps> = ({ user, className = 
   const currentUid = auth.currentUser?.uid || user.id || 'guest';
   const localStorageKey = `zenbonfire_habits_v4_${currentUid}`;
 
-  // Today's exact date string (YYYY-MM-DD)
-  const todayStr = useMemo(() => {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const date = String(now.getDate()).padStart(2, '0');
-    return `${year}-${month}-${date}`;
+  const [todayStr, setTodayStr] = useState(localDateStr);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const next = localDateStr();
+      setTodayStr((prev) => (prev === next ? prev : next));
+    }, 60_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   // 1. Fixed standard 7-day grid of Sun-Mon-Tue-Wed-Thu-Fri-Sat of the current week
@@ -185,7 +186,7 @@ export const RoutineMatrix: React.FC<RoutineMatrixProps> = ({ user, className = 
     }
 
     return days;
-  }, []);
+  }, [todayStr]);
 
   // 2. Initial state: Exactly the 3 canonical templates (Study, Reading, Workout)
   const [habits, setHabits] = useState<HabitRecord[]>(() => {
@@ -193,7 +194,7 @@ export const RoutineMatrix: React.FC<RoutineMatrixProps> = ({ user, className = 
       const saved = safeGetItem(localStorageKey);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length >= 3) {
+        if (Array.isArray(parsed)) {
           return parsed;
         }
       }
@@ -273,14 +274,18 @@ export const RoutineMatrix: React.FC<RoutineMatrixProps> = ({ user, className = 
       if (!isMounted) return;
 
       if (!fetchedHabits || fetchedHabits.length === 0) {
-        // If we already have user habits in memory/local storage, don't erase them!
-        if (habitsRef.current.length > 0) {
-          syncToBackend(habitsRef.current);
-          if (auth.currentUser && !currentUid.startsWith('usr_guest')) {
-            syncLocalHabitsToFirestore(currentUid, habitsRef.current).catch(() => {});
-          }
-          return;
+        const migrateKey = `zenbonfire_habits_migrated_${currentUid}`;
+        if (
+          habitsRef.current.length > 0
+          && auth.currentUser
+          && !currentUid.startsWith('guest_')
+          && !safeGetItem(migrateKey)
+        ) {
+          safeSetItem(migrateKey, '1');
+          syncLocalHabitsToFirestore(currentUid, habitsRef.current).catch(() => {});
         }
+        if (habitsRef.current.length > 0) return;
+        if (safeGetItem(localStorageKey)) return;
 
         // Fresh first-time boot: seed canonical 3 templates
         const initial = CANONICAL_TEMPLATES.map((t) => ({

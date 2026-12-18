@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { SoundscapeTrack } from '../types';
 import { CURATED_SOUNDSCAPES } from '../utils/soundscapes';
+import { youTubeUrlOrNull } from '../utils/youtube';
 import { SoundscapeArtwork } from './SoundscapeArtworks';
 
 interface SoundscapeLibraryModalProps {
@@ -32,6 +33,7 @@ export const SoundscapeLibraryModal: React.FC<SoundscapeLibraryModalProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [customInputUrl, setCustomInputUrl] = useState('');
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -45,11 +47,15 @@ export const SoundscapeLibraryModal: React.FC<SoundscapeLibraryModalProps> = ({
 
   const handleApplyCustomUrl = (e: React.FormEvent) => {
     e.preventDefault();
-    if (customInputUrl.trim()) {
-      onSetCustomUrl(customInputUrl.trim());
-      setCustomInputUrl('');
-      onClose();
+    const parsed = youTubeUrlOrNull(customInputUrl);
+    if (!parsed) {
+      setUrlError('Paste a youtube.com or youtu.be link.');
+      return;
     }
+    onSetCustomUrl(parsed);
+    setCustomInputUrl('');
+    setUrlError(null);
+    onClose();
   };
 
   return (
@@ -108,7 +114,10 @@ export const SoundscapeLibraryModal: React.FC<SoundscapeLibraryModalProps> = ({
                   type="url"
                   placeholder="Paste YouTube music URL..."
                   value={customInputUrl}
-                  onChange={(e) => setCustomInputUrl(e.target.value)}
+                  onChange={(e) => {
+                    setCustomInputUrl(e.target.value);
+                    if (urlError) setUrlError(null);
+                  }}
                   className="w-full sm:w-56 px-3 py-2 rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0EA5E9]"
                 />
                 <button
@@ -121,6 +130,9 @@ export const SoundscapeLibraryModal: React.FC<SoundscapeLibraryModalProps> = ({
                 </button>
               </form>
             </div>
+            {urlError && (
+              <p className="text-xs text-rose-300" role="alert">{urlError}</p>
+            )}
 
             {/* Category Filter Chips */}
             <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">

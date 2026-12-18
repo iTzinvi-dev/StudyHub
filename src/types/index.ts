@@ -16,6 +16,9 @@ export interface UserProfile {
   dailyGoalHours: number;
   todayMinutes: number;
   createdAt: string;
+  lastFocusDate?: string;
+  lastStreakDate?: string;
+  frozenDays?: string[];
 }
 
 export interface RoomMember {

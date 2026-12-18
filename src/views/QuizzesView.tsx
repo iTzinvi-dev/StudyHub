@@ -17,6 +17,7 @@ export const QuizzesView: React.FC = () => {
   const [topicInput, setTopicInput] = useState('');
   const [activeTopic, setActiveTopic] = useState('Calculus & Derivatives');
   const [isLoading, setIsLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
   const [isCompleted, setIsCompleted] = useState(false);
@@ -77,6 +78,7 @@ export const QuizzesView: React.FC = () => {
     if (!t || isLoading) return;
 
     setIsLoading(true);
+    setLoadError(null);
     setActiveTopic(t);
     setSelectedAnswers({});
     setCurrentIdx(0);
@@ -87,8 +89,8 @@ export const QuizzesView: React.FC = () => {
       if (generated && generated.length > 0) {
         setQuestions(generated);
       }
-    } catch {
-      console.warn('Fallback recall questions used');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not generate a quiz.');
     } finally {
       setIsLoading(false);
       setTopicInput('');
@@ -172,6 +174,11 @@ export const QuizzesView: React.FC = () => {
             </button>
           ))}
         </div>
+        {loadError && (
+          <p className="mt-3 text-sm text-rose-300 font-qurova" role="alert">
+            {loadError}
+          </p>
+        )}
       </motion.header>
 
       {/* Quiz Card */}

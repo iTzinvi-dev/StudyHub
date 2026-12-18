@@ -91,6 +91,7 @@ export const App: React.FC = () => {
     signOut,
     updateUser,
     logFocusSession,
+    useFreezeTicket,
     sessionRecords,
     sessionsByDate,
     loadingSessions
@@ -212,12 +213,22 @@ export const App: React.FC = () => {
     };
   });
 
-  // Timer State
+  // Timer State. One remaining-seconds counter so 0:00 cannot roll over to 0:59.
   const [initialMinutes, setInitialMinutes] = useState(50);
-  const [timerMinutes, setTimerMinutes] = useState(50);
-  const [timerSeconds, setTimerSeconds] = useState(0);
+  const [remainingSeconds, setRemainingSeconds] = useState(50 * 60);
+  const timerMinutes = Math.floor(remainingSeconds / 60);
+  const timerSeconds = remainingSeconds % 60;
   const [isRunning, setIsRunning] = useState(false);
   const [phaseLabel, setPhaseLabel] = useState('DEEP WORK PHASE');
+  const focusElapsedRef = useRef(0);
+  const remainingRef = useRef(remainingSeconds);
+  remainingRef.current = remainingSeconds;
+  const phaseRef = useRef(phaseLabel);
+  phaseRef.current = phaseLabel;
+  const focusPhaseRef = useRef(phaseLabel);
+  const logFocusRef = useRef(logFocusSession);
+  logFocusRef.current = logFocusSession;
+  const completionLoggedRef = useRef(false);
   const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
 
   // Modals & Tips
@@ -318,44 +329,50 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Master Timer countdown loop
-  const timerRef = useRef<number | null>(null);
   useEffect(() => {
-    if (isRunning) {
-      timerRef.current = window.setInterval(() => {
-        setTimerSeconds((prevSec) => {
-          if (prevSec > 0) {
-            return prevSec - 1;
-          } else {
-            setTimerMinutes((prevMin) => {
-              if (prevMin > 0) {
-                return prevMin - 1;
-              } else {
-                // Timer completed
-                setIsRunning(false);
-                setIsZenModeActive(false);
-                logFocusSession(initialMinutes, phaseLabel).then((res) => {
-                  if (res?.targetMet) {
-                    triggerToast(`4-Hour Daily Goal Met! Streak incremented to ${res.newStreak} Days! 🔥`);
-                  } else {
-                    triggerToast('Session Accomplished. Focus logged in your Heatmap.');
-                  }
-                });
-                return 0;
-              }
-            });
-            return 59;
-          }
-        });
-      }, 1000);
-    } else {
-      if (timerRef.current) clearInterval(timerRef.current);
+    if (!phaseLabel.toUpperCase().includes('REST')) {
+      focusPhaseRef.current = phaseLabel;
     }
+  }, [phaseLabel]);
 
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
+  // Master Timer countdown loop. Logging happens after the clock hits zero, not inside setState.
+  useEffect(() => {
+    if (!isRunning) return;
+    const timerId = window.setInterval(() => {
+      if (remainingRef.current <= 0) return;
+      if (!phaseRef.current.toUpperCase().includes('REST')) {
+        focusElapsedRef.current += 1;
+      }
+      setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timerId);
   }, [isRunning]);
+
+  useEffect(() => {
+    if (!isRunning || remainingSeconds !== 0) return;
+    setIsRunning(false);
+    setIsZenModeActive(false);
+    if (auth.currentUser) {
+      setZenModePresence(auth.currentUser.uid, false, activeRoom.id, user.name, user.avatarId);
+    }
+    if (completionLoggedRef.current) return;
+    completionLoggedRef.current = true;
+    const elapsedMinutes = Math.floor(focusElapsedRef.current / 60);
+    const phase = focusPhaseRef.current;
+    focusElapsedRef.current = 0;
+    setRemainingSeconds(initialMinutes * 60);
+    if (elapsedMinutes < 1) {
+      triggerToast(phaseRef.current.toUpperCase().includes('REST') ? 'Rest complete.' : 'Session ended.');
+      return;
+    }
+    void logFocusRef.current(elapsedMinutes, phase).then((res) => {
+      if (res?.targetMet) {
+        triggerToast(`4-Hour Daily Goal Met! Streak incremented to ${res.newStreak} Days!`);
+      } else {
+        triggerToast('Session accomplished. Focus logged in your heatmap.');
+      }
+    });
+  }, [isRunning, remainingSeconds, initialMinutes, activeRoom.id, user.name, user.avatarId]);
 
   // Save user profile to Firebase & localStorage
   const handleSaveUser = (updated: UserProfile) => {
@@ -411,9 +428,11 @@ export const App: React.FC = () => {
 
   // Plan Approval Flow - sets timer and starts directly into Zen Sanctuary
   const handleApprovePlan = (minutes: number, phase: string) => {
-    setInitialMinutes(minutes);
-    setTimerMinutes(minutes);
-    setTimerSeconds(0);
+    const bounded = Math.min(300, Math.max(1, Math.round(minutes)));
+    setInitialMinutes(bounded);
+    setRemainingSeconds(bounded * 60);
+    focusElapsedRef.current = 0;
+    completionLoggedRef.current = false;
     setPhaseLabel(phase);
     setIsRunning(true);
     setIsPlanModalOpen(false);
@@ -453,8 +472,9 @@ export const App: React.FC = () => {
   // Reset timer back to beginning of active plan
   const handleResetTimer = () => {
     setIsRunning(false);
-    setTimerMinutes(initialMinutes);
-    setTimerSeconds(0);
+    setRemainingSeconds(initialMinutes * 60);
+    focusElapsedRef.current = 0;
+    completionLoggedRef.current = false;
     triggerToast(`Timer reset to ${initialMinutes}:00.`);
   };
 
@@ -465,18 +485,17 @@ export const App: React.FC = () => {
     if (auth.currentUser) {
       setZenModePresence(auth.currentUser.uid, false, activeRoom.id, user.name, user.avatarId);
     }
-    const remainingSeconds = timerMinutes * 60 + timerSeconds;
-    const elapsedSeconds = Math.max(0, initialMinutes * 60 - remainingSeconds);
-    const elapsedMinutes = elapsedSeconds >= 60 ? Math.ceil(elapsedSeconds / 60) : 0;
-    if (elapsedMinutes === 0) {
-      setTimerMinutes(initialMinutes);
-      setTimerSeconds(0);
+    const elapsedMinutes = Math.floor(focusElapsedRef.current / 60);
+    completionLoggedRef.current = true;
+    if (elapsedMinutes < 1) {
+      setRemainingSeconds(initialMinutes * 60);
+      focusElapsedRef.current = 0;
       triggerToast('Start the timer before finishing a focus session.');
       return;
     }
-    const res = await logFocusSession(elapsedMinutes, phaseLabel);
-    setTimerMinutes(initialMinutes);
-    setTimerSeconds(0);
+    const res = await logFocusSession(elapsedMinutes, focusPhaseRef.current);
+    setRemainingSeconds(initialMinutes * 60);
+    focusElapsedRef.current = 0;
     if (res.targetMet) {
       triggerToast(`4-Hour Daily Goal Met! Streak incremented to ${res.newStreak} Days! 🔥`);
     } else {
@@ -487,6 +506,10 @@ export const App: React.FC = () => {
   // Create Private Room Flow (Firestore Real-time)
   const handleCreateRoom = async () => {
     try {
+      if (!auth.currentUser) {
+        triggerToast('Sign in to create a private room.');
+        return;
+      }
       const newRoom = await createSanctuaryRoom('Private Sanctuary', true);
       setActiveRoom(newRoom);
       triggerToast(`Room Created: ${newRoom.code}. Share code to study together.`);
@@ -502,11 +525,13 @@ export const App: React.FC = () => {
     if (room) {
       setActiveRoom(room);
       triggerToast(`Entered Room: ${room.code}. Real-time presence linked.`);
+    } else {
+      triggerToast('No sanctuary found for that code.');
     }
   };
 
   // Daily 4-Hour Goal calculation
-  const fourHourGoalMinutes = user.dailyGoalHours * 60; // 240m
+  const fourHourGoalMinutes = (user.dailyGoalHours > 0 ? user.dailyGoalHours : 4) * 60;
   const fourHourProgressPercent = Math.min(
     100,
     Math.round((user.todayMinutes / fourHourGoalMinutes) * 100)
@@ -613,10 +638,9 @@ export const App: React.FC = () => {
             onAudioChange={setAudioVolumes}
             onToggleTimer={() => setIsRunning(!isRunning)}
             onSkipTimer={() => {
-              setTimerMinutes(5);
-              setTimerSeconds(0);
+              setRemainingSeconds(5 * 60);
               setPhaseLabel('REST PHASE');
-              triggerToast('Rest Phase Initiated. Recharge your intellect.');
+              triggerToast('Rest phase initiated. Rest time is not logged as focus.');
             }}
             onFinishSession={handleFinishSession}
             onExitZen={handleExitZen}
@@ -675,6 +699,7 @@ export const App: React.FC = () => {
                       isRunning={isRunning}
                       phaseLabel={phaseLabel}
                       fourHourProgressPercent={fourHourProgressPercent}
+                      sessionsByDate={sessionsByDate}
                       audioVolumes={audioVolumes}
                       onAudioChange={setAudioVolumes}
                       onOpenPlanModal={() => setIsPlanModalOpen(true)}
@@ -745,6 +770,7 @@ export const App: React.FC = () => {
                       sessionRecords={sessionRecords}
                       loadingSessions={loadingSessions}
                       onUpdateUser={updateUser}
+                      onUseFreezeTicket={useFreezeTicket}
                       onOpenShareModal={() => setIsShareModalOpen(true)}
                       onOpenLogin={() => setIsOnboardingOpen(true)}
                       onThemeModeChange={handleThemeModeChange}

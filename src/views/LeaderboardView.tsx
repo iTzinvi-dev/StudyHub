@@ -6,6 +6,7 @@ import { Trophy, Flame, Clock } from 'lucide-react';
 import { subscribeLeaderboard } from '../lib/firebase';
 
 interface LeaderboardUser {
+  id?: string;
   rank: number;
   name: string;
   username: string;
@@ -56,7 +57,7 @@ export const LeaderboardView: React.FC<{ currentUser?: UserProfile }> = ({ curre
           Focus Luminaries
         </h1>
         <p className="text-sm text-slate-300 mt-1 font-qurova">
-          Leaderboard rankings are verified by real-time deep focus hours.
+          Ranked by focus hours logged in the sanctuary.
         </p>
       </motion.header>
 
@@ -78,7 +79,7 @@ export const LeaderboardView: React.FC<{ currentUser?: UserProfile }> = ({ curre
 
             return (
               <motion.div
-                key={item.username || item.rank}
+                key={item.id || `${item.rank}-${item.username}`}
                 whileHover={{ y: -3 }}
                 className={`p-5 rounded-3xl border flex flex-col items-center text-center relative backdrop-blur-2xl ${podiumBorder}`}
               >
@@ -138,7 +139,7 @@ export const LeaderboardView: React.FC<{ currentUser?: UserProfile }> = ({ curre
           <div className="divide-y divide-white/5">
             {effectiveUsers.map((soul) => (
               <div
-                key={soul.username || soul.rank}
+                key={soul.id || `${soul.rank}-${soul.username}`}
                 className={`px-6 py-3.5 grid grid-cols-12 items-center text-sm transition-colors ${
                   soul.isCurrentUser
                     ? 'bg-white/[0.08] ring-1 ring-white/15'

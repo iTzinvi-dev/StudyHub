@@ -1,12 +1,10 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import { User as FirebaseUser, onAuthStateChanged } from 'firebase/auth';
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
+import { User as FirebaseUser } from 'firebase/auth';
 import {
   auth,
   signInWithGoogle as fbSignInWithGoogle,
   signOutUser as fbSignOutUser,
-  getOrCreateUserProfile,
-  updateUserInFirestore,
-  subscribeUserProfile
+  updateUserInFirestore
 } from '../lib/firebase';
 import { UserProfile } from '../types';
 import { safeGetItem, safeSetItem, safeRemoveItem } from '../utils/storage';
@@ -65,50 +63,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-
-  useEffect(() => {
-    let profileUnsub: (() => void) | null = null;
-
-    const authUnsub = onAuthStateChanged(auth, async (fbUser) => {
-      setLoading(true);
-      setFirebaseUser(fbUser);
-
-      if (fbUser) {
-        try {
-          const profile = await getOrCreateUserProfile(fbUser);
-          setUser(profile);
-          safeSetItem('zenbonfire_user', JSON.stringify(profile));
-
-          profileUnsub = subscribeUserProfile(fbUser.uid, (updated) => {
-            setUser(updated);
-            safeSetItem('zenbonfire_user', JSON.stringify(updated));
-          });
-        } catch (err) {
-          console.warn('[AuthContext] Profile sync error:', err);
-        }
-      } else {
-        // Logged-out / Guest mode
-        try {
-          const saved = safeGetItem('zenbonfire_user');
-          if (saved) {
-            setUser(JSON.parse(saved));
-          } else {
-            setUser(defaultGuest);
-          }
-        } catch {
-          setUser(defaultGuest);
-        }
-      }
-
-      setLoading(false);
-    });
-
-    return () => {
-      authUnsub();
-      if (profileUnsub) profileUnsub();
-    };
-  }, [defaultGuest]);
+  const loading = false;
 
   const signInWithGoogle = useCallback(async () => {
     try {

@@ -12,18 +12,45 @@ import {
   updatePresence,
   subscribeRoomPresence,
   subscribeUserSessions,
+  consumeFreezeTicket as fbConsumeFreezeTicket,
   FocusSessionRecord,
   testFirebaseConnection
 } from '../lib/firebase';
 import { UserProfile, RoomMember } from '../types';
 import { safeGetItem, safeSetItem, safeRemoveItem } from '../utils/storage';
 import { generateSessionId } from '../utils/secureId';
+import { localDateStr, nextFocusStats } from '../utils/dates';
+
+const GUEST_SESSIONS_KEY = 'zenbonfire_guest_sessions';
+
+function readGuestProfile(fallback: UserProfile): UserProfile {
+  const saved = safeGetItem('zenbonfire_user');
+  if (!saved) return fallback;
+  try {
+    const parsed = JSON.parse(saved) as UserProfile;
+    if (typeof parsed?.id === 'string' && parsed.id.startsWith('guest_')) return parsed;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function readGuestSessions(): { records: FocusSessionRecord[]; byDate: Record<string, number> } {
+  const saved = safeGetItem(GUEST_SESSIONS_KEY);
+  if (!saved) return { records: [], byDate: {} };
+  try {
+    const parsed = JSON.parse(saved) as { records?: FocusSessionRecord[]; byDate?: Record<string, number> };
+    return {
+      records: Array.isArray(parsed.records) ? parsed.records : [],
+      byDate: parsed.byDate && typeof parsed.byDate === 'object' ? parsed.byDate : {}
+    };
+  } catch {
+    return { records: [], byDate: {} };
+  }
+}
 
 export function useFirebase(defaultUser: UserProfile, activeRoomId: string = 'public_lounge') {
-  const [user, setUser] = useState<UserProfile>(() => {
-    const saved = safeGetItem('zenbonfire_user');
-    return saved ? JSON.parse(saved) : defaultUser;
-  });
+  const [user, setUser] = useState<UserProfile>(() => readGuestProfile(defaultUser));
   const [loading, setLoading] = useState(true);
   const [isAfk, setIsAfk] = useState(false);
   const [liveMembers, setLiveMembers] = useState<RoomMember[]>([]);
@@ -45,66 +72,73 @@ export function useFirebase(defaultUser: UserProfile, activeRoomId: string = 'pu
   // 2. Auth State Listener & Real-time Profile Sync
   useEffect(() => {
     let profileUnsub: (() => void) | null = null;
+    let presenceUnsub: (() => void) | null = null;
+    let generation = 0;
+
+    const clearProfile = () => {
+      if (profileUnsub) profileUnsub();
+      profileUnsub = null;
+      if (presenceUnsub) presenceUnsub();
+      presenceUnsub = null;
+    };
 
     const authUnsub = onAuthStateChanged(auth, async (fbUser) => {
+      const gen = ++generation;
+      clearProfile();
       setLoading(true);
       if (fbUser) {
         try {
           const profile = await getOrCreateUserProfile(fbUser);
+          if (gen !== generation) return;
           setUser(profile);
           safeSetItem('zenbonfire_user', JSON.stringify(profile));
+          setSessionRecords([]);
+          setSessionsByDate({});
 
-          // Set up Realtime Database onDisconnect() and initial [Studying] presence
-          await setupRealtimePresence(
+          presenceUnsub = await setupRealtimePresence(
             fbUser.uid,
             profile.name,
             profile.avatarId,
             activeRoomIdRef.current
           );
 
-          // Real-time synchronization of user document
-          profileUnsub = subscribeUserProfile(fbUser.uid, (updatedProfile) => {
+          const stopProfile = subscribeUserProfile(fbUser.uid, (updatedProfile) => {
             setUser(updatedProfile);
             safeSetItem('zenbonfire_user', JSON.stringify(updatedProfile));
           });
 
-          // Real-time subscription to focus sessions
           setLoadingSessions(true);
-          const sessionsUnsub = subscribeUserSessions(fbUser.uid, (byDate, records) => {
+          const stopSessions = subscribeUserSessions(fbUser.uid, (byDate, records) => {
             setSessionsByDate(byDate);
             setSessionRecords(records);
             setLoadingSessions(false);
           });
 
-          const origProfileUnsub = profileUnsub;
           profileUnsub = () => {
-            if (origProfileUnsub) origProfileUnsub();
-            sessionsUnsub();
+            stopProfile();
+            stopSessions();
           };
         } catch (err) {
-          console.error('Failed to sync authenticated user profile:', err);
+          if (gen === generation) console.error('Failed to sync authenticated user profile:', err);
         }
       } else {
-        // Guest mode: use local profile and offline-first storage
-        const saved = safeGetItem('zenbonfire_user');
-        if (saved) {
-          try {
-            setUser(JSON.parse(saved));
-          } catch {
-            setUser(defaultUser);
-          }
-        } else {
-          setUser(defaultUser);
-        }
+        safeRemoveItem('zenbonfire_user');
+        const guest = readGuestProfile(defaultUser);
+        setUser(guest);
+        const stored = readGuestSessions();
+        setSessionRecords(stored.records);
+        setSessionsByDate(stored.byDate);
+        setLoadingSessions(false);
       }
-      setLoading(false);
+      if (gen === generation) setLoading(false);
     });
 
     return () => {
+      generation += 1;
       authUnsub();
-      if (profileUnsub) profileUnsub();
+      clearProfile();
     };
-  }, []);
+  }, [defaultUser]);
 
   // 3. Real-time Presence Engine (AFK Radar & Heartbeat)
   useEffect(() => {
@@ -237,49 +271,88 @@ export function useFirebase(defaultUser: UserProfile, activeRoomId: string = 'pu
 
   // 9. Log Focus Session & Increment Streak on 4-hour Daily Target
   const logFocusSession = useCallback(async (minutes: number, phase: string = 'DEEP WORK PHASE') => {
-    const currentUid = auth.currentUser?.uid || user.id;
-    const hoursAdded = Math.round((minutes / 60) * 10) / 10;
-    const todayStr = new Date().toISOString().split('T')[0];
-
+    const localNext = nextFocusStats({
+      totalHours: user.totalFocusHours,
+      streak: user.streak,
+      todayMinutes: user.todayMinutes,
+      lastFocusDate: user.lastFocusDate,
+      lastStreakDate: user.lastStreakDate,
+      frozenDays: user.frozenDays,
+      sessionMinutes: minutes
+    });
     let result = {
-      newTotalHours: Math.round(((user.totalFocusHours || 0) + hoursAdded) * 10) / 10,
-      newStreak: user.streak,
-      targetMet: false
+      newTotalHours: localNext.totalHours,
+      newStreak: localNext.streak,
+      targetMet: localNext.targetMet
     };
+    let wroteRemote = false;
 
     if (auth.currentUser) {
       try {
-        result = await fbLogFocusSession(currentUid, minutes, phase);
+        result = await fbLogFocusSession(auth.currentUser.uid, minutes, phase);
+        wroteRemote = true;
       } catch (err) {
         console.warn('Logging session to Firebase error:', err);
       }
     }
 
-    // Optimistically update sessions for instant heatmap responsiveness
-    const newRecord: FocusSessionRecord = {
-      id: generateSessionId(),
-      minutes,
-      hours: hoursAdded,
-      date: todayStr,
-      phase,
-      createdAt: new Date().toISOString()
-    };
-    setSessionRecords((prev) => [newRecord, ...prev]);
-    setSessionsByDate((prev) => ({
-      ...prev,
-      [todayStr]: Math.round(((prev[todayStr] || 0) + hoursAdded) * 10) / 10
-    }));
+    if (!wroteRemote) {
+      const newRecord: FocusSessionRecord = {
+        id: generateSessionId(),
+        minutes,
+        hours: localNext.hoursAdded,
+        date: localNext.lastFocusDate,
+        phase,
+        createdAt: new Date().toISOString()
+      };
+      const records = [newRecord, ...sessionRecords];
+      const byDate = {
+        ...sessionsByDate,
+        [localNext.lastFocusDate]: Math.round(((sessionsByDate[localNext.lastFocusDate] || 0) + localNext.hoursAdded) * 10) / 10
+      };
+      setSessionRecords(records);
+      setSessionsByDate(byDate);
+      safeSetItem(GUEST_SESSIONS_KEY, JSON.stringify({ records, byDate }));
+    }
 
     const updatedUser: UserProfile = {
       ...user,
       totalFocusHours: result.newTotalHours,
       streak: result.newStreak,
-      todayMinutes: (user.todayMinutes || 0) + minutes
+      todayMinutes: localNext.todayMinutes,
+      lastFocusDate: localNext.lastFocusDate,
+      lastStreakDate: result.targetMet ? localNext.lastStreakDate : user.lastStreakDate
     };
     setUser(updatedUser);
-    safeSetItem('zenbonfire_user', JSON.stringify(updatedUser));
+    if (!auth.currentUser) safeSetItem('zenbonfire_user', JSON.stringify(updatedUser));
 
     return result;
+  }, [user, sessionRecords, sessionsByDate]);
+
+  const useFreezeTicket = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    const today = localDateStr();
+    if ((user.frozenDays || []).includes(today)) {
+      return { ok: true, message: 'Today is already frozen.' };
+    }
+    if ((user.freezeTickets || 0) <= 0) {
+      return { ok: false, message: 'No freeze tickets left.' };
+    }
+    if (!auth.currentUser) {
+      const updated: UserProfile = {
+        ...user,
+        freezeTickets: user.freezeTickets - 1,
+        frozenDays: [...(user.frozenDays || []), today]
+      };
+      setUser(updated);
+      safeSetItem('zenbonfire_user', JSON.stringify(updated));
+      return { ok: true, message: 'Today is frozen. A missed day you froze will not reset your streak.' };
+    }
+    try {
+      await fbConsumeFreezeTicket(auth.currentUser.uid);
+      return { ok: true, message: 'Today is frozen. A missed day you froze will not reset your streak.' };
+    } catch {
+      return { ok: false, message: 'Could not use a freeze ticket.' };
+    }
   }, [user]);
 
   return {
@@ -291,6 +364,7 @@ export function useFirebase(defaultUser: UserProfile, activeRoomId: string = 'pu
     signOut,
     updateUser,
     logFocusSession,
+    useFreezeTicket,
     sessionRecords,
     sessionsByDate,
     loadingSessions

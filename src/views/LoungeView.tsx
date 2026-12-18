@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { UserProfile, Room, RoomMember, AudioVolumes, BackgroundSceneId, TabType } from '../types';
+import { localDateStr } from '../utils/dates';
 import { AvatarIcon } from '../utils/avatars';
 import { AudioMixerBar } from '../components/AudioMixerBar';
 import { MemberListDrawer } from '../components/MemberListDrawer';
@@ -50,6 +51,7 @@ interface LoungeViewProps {
   isRunning: boolean;
   phaseLabel: string;
   fourHourProgressPercent: number;
+  sessionsByDate?: Record<string, number>;
   audioVolumes: AudioVolumes;
   onAudioChange: (volumes: AudioVolumes) => void;
   onOpenPlanModal: () => void;
@@ -75,6 +77,7 @@ export const LoungeView: React.FC<LoungeViewProps> = ({
   isRunning,
   phaseLabel,
   fourHourProgressPercent,
+  sessionsByDate = {},
   audioVolumes,
   onAudioChange,
   onOpenPlanModal,
@@ -118,13 +121,18 @@ export const LoungeView: React.FC<LoungeViewProps> = ({
     }
   };
 
-  // 4x7 Consistency Grid mockup (28 days)
-  const gridCells = [
-    [0, 1, 0, 1, 0, 0, 1],
-    [1, 1, 0, 1, 1, 0, 1],
-    [0, 1, 1, 0, 0, 1, 0],
-    [0, 0, 1, 1, 0, 1, 1]
-  ];
+  const gridCells = useMemo(() => {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - 27);
+    return Array.from({ length: 28 }, (_, index) => {
+      const day = new Date(start);
+      day.setDate(start.getDate() + index);
+      const key = localDateStr(day);
+      const hours = sessionsByDate[key] || 0;
+      return { key, hours, met: hours >= 4 };
+    });
+  }, [sessionsByDate]);
 
   const formattedTime = `${String(timerMinutes).padStart(2, '0')}:${String(timerSeconds).padStart(2, '0')}`;
   
@@ -302,19 +310,17 @@ export const LoungeView: React.FC<LoungeViewProps> = ({
               <span className="text-[#0EA5E9] font-qurov text-xs">28 Days</span>
             </div>
             <div className="grid grid-cols-7 gap-1.5 p-3 rounded-xl bg-white/[0.04] border border-white/10">
-              {gridCells.flatMap((row, rIdx) =>
-                row.map((val, cIdx) => (
+              {gridCells.map((cell) => (
                   <div
-                    key={`${rIdx}-${cIdx}`}
-                    title={val ? '≥ 4h Focus achieved' : 'Light focus period'}
+                    key={cell.key}
+                    title={cell.met ? `${cell.key}: ${cell.hours}h focused` : `${cell.key}: ${cell.hours}h`}
                     className={`w-4 h-4 rounded-xs transition-all ${
-                      val
+                      cell.met
                         ? 'bg-[#0EA5E9] shadow-[0_0_8px_rgba(14,165,233,0.6)]'
                         : 'bg-white/[0.06] hover:bg-white/[0.12]'
                     }`}
                   />
-                ))
-              )}
+                ))}
             </div>
           </div>
 
@@ -512,7 +518,7 @@ export const LoungeView: React.FC<LoungeViewProps> = ({
             {/* Calm Daily Target Pill below dock */}
             <div className="mt-3.5 flex items-center gap-2 text-xs font-qurov text-slate-300 px-3.5 py-1 rounded-full bg-white/[0.04] border border-white/10 backdrop-blur-md shadow-xs">
               <Flame className="w-3.5 h-3.5 text-[#F59E0B] fill-[#F59E0B]" />
-              <span className="text-slate-400 font-handwritten-serif text-sm">Daily Target (4h):</span>
+              <span className="text-slate-400 font-handwritten-serif text-sm">Daily Target ({user.dailyGoalHours || 4}h):</span>
               <strong className={fourHourProgressPercent >= 100 ? 'text-[#39D353]' : 'text-[#38BDF8]'}>
                 {fourHourProgressPercent}%
               </strong>

@@ -4,7 +4,6 @@ import { UserProfile, AvatarId, ThemeMode, BackgroundSceneId } from '../types';
 import { AVATAR_LIST, AvatarIcon } from '../utils/avatars';
 import { WeeklyFocusHeatmap } from '../components/WeeklyFocusHeatmap';
 import { ActivityHeatmap30d } from '../components/ActivityHeatmap30d';
-import { useFirebase } from '../hooks/useFirebase';
 import { FocusSessionRecord } from '../lib/firebase';
 import {
   Edit2,
@@ -71,6 +70,7 @@ interface ProfileViewProps {
   sessionRecords?: FocusSessionRecord[];
   loadingSessions?: boolean;
   onUpdateUser: (user: UserProfile) => void;
+  onUseFreezeTicket: () => Promise<{ ok: boolean; message: string }>;
   onOpenShareModal: () => void;
   onOpenLogin?: () => void;
   onThemeModeChange: (mode: ThemeMode) => void;
@@ -85,6 +85,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   sessionRecords,
   loadingSessions,
   onUpdateUser,
+  onUseFreezeTicket,
   onOpenShareModal,
   onOpenLogin,
   onThemeModeChange,
@@ -98,24 +99,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [freezeNotice, setFreezeNotice] = useState<string | null>(null);
   const [isThemeDropdownOpen, setIsThemeDropdownOpen] = useState(false);
 
-  // Extract verified focus history from Firestore via useFirebase fallback
-  const fallbackFirebase = useFirebase(user);
-  const activeSessionRecords = sessionRecords ?? fallbackFirebase.sessionRecords;
-  const activeSessionsByDate = sessionsByDate ?? fallbackFirebase.sessionsByDate;
-  const activeLoadingSessions = loadingSessions ?? fallbackFirebase.loadingSessions;
+  const activeSessionRecords = sessionRecords ?? [];
+  const activeSessionsByDate = sessionsByDate ?? {};
+  const activeLoadingSessions = loadingSessions ?? false;
 
   const handleUseFreezeTicket = () => {
-    if (user.freezeTickets <= 0) {
-      setFreezeNotice('No Freeze Tickets remaining for this month.');
-      return;
-    }
-    const updated: UserProfile = {
-      ...user,
-      freezeTickets: user.freezeTickets - 1
-    };
-    onUpdateUser(updated);
-    setFreezeNotice('🛡️ Streak Freeze Ticket activated! Your streak is shielded today.');
-    setTimeout(() => setFreezeNotice(null), 4000);
+    void onUseFreezeTicket().then((result) => {
+      setFreezeNotice(result.message);
+      setTimeout(() => setFreezeNotice(null), 4000);
+    });
   };
 
   const handleSaveProfile = (e: React.FormEvent) => {

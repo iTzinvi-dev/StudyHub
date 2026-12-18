@@ -5,13 +5,23 @@ import Groq from 'groq-sdk';
 import fs from 'fs';
 import path from 'path';
 import rateLimit from 'express-rate-limit';
+import {
+  MENTOR_MODEL,
+  QUIZ_MODEL,
+  gradeQuizQuestions,
+  parseChatRequest,
+  parseQuizRequest
+} from './lib/aiRequest';
 
 const app = express();
 
-// Trust the first proxy (needed for correct req.ip behind reverse proxies)
-app.set('trust proxy', 1);
+// Only trust a forwarding proxy when this process is actually behind one.
+// A default of 1 lets clients spoof X-Forwarded-For and dodge the limiter.
+if (process.env.TRUST_PROXY === '1') {
+  app.set('trust proxy', 1);
+}
 
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
 
 // --- Rate Limiting (fixes CodeQL "Missing rate limiting" alert #10) ---
 
@@ -93,26 +103,11 @@ CRITICAL FORMATTING & KATEX GUIDELINES:
 
 // API Route 1: Streaming chat route using Groq Qwen 3.8 Reasoning Model (multi-purpose mentor)
 app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
-  const { prompt, history = [] } = req.body;
-
-  if (!prompt || typeof prompt !== 'string') {
-    return res.status(400).json({ error: 'Prompt is required' });
+  const parsed = parseChatRequest(req.body);
+  if (!parsed.ok) {
+    return res.status(parsed.status).json({ error: parsed.error });
   }
-  if (prompt.length > 20000) {
-    return res.status(413).json({ error: 'Prompt is too long' });
-  }
-  if (
-    !Array.isArray(history) ||
-    history.length > 50 ||
-    history.some((message: any) =>
-      !message ||
-      typeof message !== 'object' ||
-      (message.text !== undefined && typeof message.text !== 'string') ||
-      (message.content !== undefined && typeof message.content !== 'string')
-    )
-  ) {
-    return res.status(400).json({ error: 'History must be an array of valid messages' });
-  }
+  const { prompt, history } = parsed;
 
   // Set SSE headers for streaming with zero buffering
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -128,16 +123,8 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
     { role: 'system', content: MENTOR_SYSTEM_PROMPT }
   ];
 
-  if (Array.isArray(history) && history.length > 0) {
-    for (const msg of history) {
-      const text = (msg.text || msg.content || '').trim();
-      if (!text) continue;
-      const role = msg.role === 'assistant' || msg.role === 'model' ? 'assistant' : 'user';
-      messages.push({
-        role,
-        content: text
-      });
-    }
+  for (const msg of history) {
+    messages.push({ role: msg.role, content: msg.content });
   }
 
   // Add current query
@@ -150,7 +137,7 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
 
   try {
     const stream = await groq.chat.completions.create({
-      model: 'qwen/qwen3.8-27b',
+      model: MENTOR_MODEL,
       messages,
       stream: true,
       temperature: 0.6
@@ -174,7 +161,7 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
   if (!streamedSuccess) {
     try {
       const completion = await groq.chat.completions.create({
-        model: 'qwen/qwen3.8-27b',
+        model: MENTOR_MODEL,
         messages,
         temperature: 0.6
       });
@@ -189,19 +176,20 @@ app.post('/api/chat', aiLimiter, async (req: Request, res: Response) => {
     }
   }
 
+  if (!streamedSuccess) {
+    res.write(`data: ${JSON.stringify({ error: 'The mentor is unavailable right now.' })}\n\n`);
+  }
   res.write('data: [DONE]\n\n');
   res.end();
 });
 
 // API Route 2: Strict JSON array for Active Recall quizzes with full KaTeX support using GPT OSS 20B
 app.post('/api/quiz', aiLimiter, async (req: Request, res: Response) => {
-  const { topic = 'General Knowledge and Science', count = 4 } = req.body;
-  if (typeof topic !== 'string' || topic.length > 200) {
-    return res.status(400).json({ error: 'Topic must be a string of at most 200 characters' });
+  const parsed = parseQuizRequest(req.body);
+  if (!parsed.ok) {
+    return res.status(parsed.status).json({ error: parsed.error });
   }
-  if (!Number.isInteger(count) || count < 1 || count > 10) {
-    return res.status(400).json({ error: 'Count must be an integer from 1 to 10' });
-  }
+  const { topic, count } = parsed;
 
   const prompt = `Generate exactly ${count} active recall multiple-choice quiz questions on the topic: "${topic}".
 Output MUST be a strict JSON object with a "questions" key containing an array of objects.
@@ -223,15 +211,15 @@ Each object in the array MUST strictly follow this exact schema:
   "explanation": "Clear explanation of why this answer is correct"
 }`;
 
-  let questionsArray: any[] = [];
+  let graded: ReturnType<typeof gradeQuizQuestions> = [];
 
   try {
     const completion = await groq.chat.completions.create({
-      model: 'openai/gpt-oss-20b',
+      model: QUIZ_MODEL,
       messages: [
         {
           role: 'system',
-          content: 'You are an Active Recall Quiz Engine. You MUST output strict valid JSON with a "questions" array. If math or science formulas are required, format them in KaTeX notation ($...).'
+          content: 'You are an Active Recall Quiz Engine. You MUST output strict valid JSON with a "questions" array. If math or science formulas are required, format them in KaTeX notation ($...). The correctAnswer string must exactly equal one option.'
         },
         { role: 'user', content: prompt }
       ],
@@ -240,88 +228,29 @@ Each object in the array MUST strictly follow this exact schema:
     });
 
     const content = completion.choices[0]?.message?.content || '{}';
-    let parsed: any;
+    let payload: any;
     try {
-      parsed = JSON.parse(content);
+      payload = JSON.parse(content);
     } catch {
       const cleaned = content.replace(/```json/g, '').replace(/```/g, '').trim();
-      parsed = JSON.parse(cleaned);
+      payload = JSON.parse(cleaned);
     }
 
-    const list = Array.isArray(parsed) ? parsed : (parsed.questions || parsed.quiz || []);
-    if (Array.isArray(list) && list.length > 0) {
-      questionsArray = list;
-    }
+    const list = Array.isArray(payload) ? payload : (payload.questions || payload.quiz || []);
+    graded = gradeQuizQuestions(list);
   } catch (error: any) {
-    console.warn('[Quiz Engine] GPT OSS 20B error:', error?.message || error);
+    console.warn('[Quiz Engine] generation error:', error?.message || error);
   }
 
-  if (questionsArray.length === 0) {
-    const lowerTopic = String(topic).toLowerCase();
-    const isMath = lowerTopic.includes('math') || lowerTopic.includes('calc') || lowerTopic.includes('algebra') || lowerTopic.includes('quadrat') || lowerTopic.includes('deriv') || lowerTopic.includes('integr') || lowerTopic.includes('physic') || lowerTopic.includes('equat') || lowerTopic.includes('matrix');
-
-    if (isMath) {
-      // Dynamic authentic KaTeX math fallback
-      questionsArray = [
-        {
-          question: `What is the derivative of $f(x) = 3x^2 + 5x - 7$ with respect to $x$?`,
-          options: [`$6x + 5$`, `$6x - 7$`, `$3x + 5$`, `$6x^2 + 5$`],
-          correctAnswer: `$6x + 5$`,
-          explanation: `Using the power rule $\\frac{d}{dx}[x^n] = n x^{n-1}$, we get $\\frac{d}{dx}[3x^2] = 6x$, $\\frac{d}{dx}[5x] = 5$, and constant $-7$ differentiates to $0$, yielding $6x + 5$.`
-        },
-        {
-          question: `What are the roots of the quadratic equation $x^2 - 5x + 6 = 0$?`,
-          options: [`$x = 2$ and $x = 3$`, `$x = -2$ and $x = -3$`, `$x = 1$ and $x = 6$`, `$x = -1$ and $x = 6$`],
-          correctAnswer: `$x = 2$ and $x = 3$`,
-          explanation: `Factoring the quadratic yields $(x - 2)(x - 3) = 0$, so the roots are $x = 2$ and $x = 3$.`
-        },
-        {
-          question: `What is the value of the definite integral $\\int_{0}^{2} 3x^2 \\, dx$?`,
-          options: [`$8$`, `$6$`, `$12$`, `$4$`],
-          correctAnswer: `$8$`,
-          explanation: `The antiderivative of $3x^2$ is $x^3$. Evaluating from $0$ to $2$: $2^3 - 0^3 = 8$.`
-        }
-      ];
-    } else {
-      // Universal conceptual fallback quiz questions
-      questionsArray = [
-        {
-          question: `What is the core foundational principle behind ${topic}?`,
-          options: [
-            'Systematic inquiry and verified observation',
-            'Arbitrary random chance',
-            'Uncontrolled trial without feedback',
-            'Static unchanging axioms'
-          ],
-          correctAnswer: 'Systematic inquiry and verified observation',
-          explanation: 'Deep learning across any discipline relies on structured observation, hypothesis testing, and conceptual synthesis.'
-        },
-        {
-          question: `How is knowledge in ${topic} best applied?`,
-          options: [
-            'Through active recall and practical problem-solving',
-            'Through passive memorization without context',
-            'By ignoring foundational fundamentals',
-            'Exclusively in isolated theory'
-          ],
-          correctAnswer: 'Through active recall and practical problem-solving',
-          explanation: 'Active application solidifies neural connections and fosters intuitive mastery.'
-        }
-      ];
-    }
+  if (graded.length === 0) {
+    return res.status(502).json({ error: 'The quiz could not be graded reliably. Try again.' });
   }
 
   res.json({
     topic,
-    questions: questionsArray.map((q: any, i: number) => ({
+    questions: graded.map((q, i) => ({
       id: `q_${Date.now()}_${i}`,
-      question: q.question,
-      options: Array.isArray(q.options) ? q.options : [],
-      correctIndex: Array.isArray(q.options)
-        ? Math.max(0, q.options.findIndex((opt: string) => opt === q.correctAnswer))
-        : 0,
-      correctAnswer: q.correctAnswer || (q.options && q.options[0]) || '',
-      explanation: q.explanation || 'Verified concept.'
+      ...q
     }))
   });
 });
@@ -356,18 +285,19 @@ const THEME_PRESETS = {
   }
 };
 
-let currentServerThemeMode: 'dark' | 'light' | 'system' = 'dark';
+function themeForMode(mode: unknown) {
+  return mode === 'light' ? THEME_PRESETS.light : THEME_PRESETS.dark;
+}
 
-// API Route 3: Theme Configuration & Active Palette
+// Theme is derived from the request. It is not stored on the process.
 app.get('/api/theme', (req: Request, res: Response) => {
-  const reqMode = (req.query.mode as string) || currentServerThemeMode;
-  const effectiveMode = reqMode === 'light' ? 'light' : 'dark';
-  const theme = THEME_PRESETS[effectiveMode];
+  const effectiveMode = req.query.mode === 'light' ? 'light' : 'dark';
+  const theme = themeForMode(effectiveMode);
 
   res.json({
     status: 'ok',
     app: 'StudyHub',
-    currentMode: currentServerThemeMode,
+    currentMode: effectiveMode,
     effectiveMode,
     theme,
     presets: THEME_PRESETS,
@@ -379,46 +309,29 @@ app.get('/api/theme', (req: Request, res: Response) => {
   });
 });
 
-// API Route 4: Sync Theme Preference from client
 app.post('/api/theme', (req: Request, res: Response) => {
-  const { mode } = req.body;
-  if (mode === 'light' || mode === 'dark' || mode === 'system') {
-    currentServerThemeMode = mode;
-  }
-  const effectiveMode = currentServerThemeMode === 'light' ? 'light' : 'dark';
+  const mode = req.body?.mode === 'light' ? 'light' : 'dark';
   res.json({
     status: 'ok',
-    currentMode: currentServerThemeMode,
-    theme: THEME_PRESETS[effectiveMode]
+    currentMode: mode,
+    theme: themeForMode(mode)
   });
 });
 
-// API Route 5: Health & Theme Status
 app.get('/api/health', (_req: Request, res: Response) => {
-  const isLight = currentServerThemeMode === 'light';
   res.json({
     status: 'ok',
     app: 'StudyHub Focus Sanctuary',
-    theme: currentServerThemeMode,
-    themeColor: isLight ? '#F8FAFC' : '#090D16',
-    accentColor: isLight ? '#0284C7' : '#0EA5E9',
     uptime: Math.round(process.uptime()),
     timestamp: new Date().toISOString()
   });
 });
 
-// In-memory ultra-fast cache for routine habits
-const trackerHabitsCache = new Map<string, any[]>();
-
-// API Route 6: Fast Routine Tracker Canonical Presets & Goals
-app.get('/api/tracker/habits', (req: Request, res: Response) => {
-  const userId = String(req.query.userId || 'guest');
-  const cached = trackerHabitsCache.get(userId);
-
-  res.setHeader('Cache-Control', 'public, max-age=60');
+// Templates only. Habit rows stay in Firestore and local storage, not in process memory.
+app.get('/api/tracker/habits', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'public, max-age=300');
   res.json({
     status: 'ok',
-    cachedHabits: cached || null,
     canonicalTemplates: [
       { id: 'template_study', name: 'Study', defaultGoal: 60, unit: 'mins', order: 0 },
       { id: 'template_reading', name: 'Reading', defaultGoal: 30, unit: 'mins', order: 1 },
@@ -431,9 +344,9 @@ app.get('/api/tracker/habits', (req: Request, res: Response) => {
 
 // API Route 7: Ultra-Fast Tracker Batch Sync & Consistency Analytics
 app.post('/api/tracker/sync', (req: Request, res: Response) => {
-  const { habits = [], userId = 'guest' } = req.body;
+  const habits = Array.isArray(req.body?.habits) ? req.body.habits.slice(0, 40) : null;
 
-  if (!Array.isArray(habits)) {
+  if (!habits) {
     return res.status(400).json({ error: 'Habits must be an array' });
   }
 
@@ -475,10 +388,6 @@ app.post('/api/tracker/sync', (req: Request, res: Response) => {
     };
   });
 
-  if (userId) {
-    trackerHabitsCache.set(userId, sanitized);
-  }
-
   const completionRate = totalGoalsToday > 0 ? Math.round((completedGoalsToday / totalGoalsToday) * 100) : 0;
 
   res.json({
@@ -497,8 +406,7 @@ app.post('/api/tracker/sync', (req: Request, res: Response) => {
 
 // Theme-Aware Dynamic Web App Manifest
 app.get('/manifest.json', (req: Request, res: Response) => {
-  const themeQuery = req.query.theme as string;
-  const isLight = themeQuery === 'light' || (themeQuery === undefined && currentServerThemeMode === 'light');
+  const isLight = req.query.theme === 'light';
   const themeColor = isLight ? '#F8FAFC' : '#090D16';
   const bgColor = isLight ? '#F8FAFC' : '#090D16';
 

@@ -5,17 +5,23 @@
  */
 
 const ALPHANUMERIC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 /**
  * Generate a cryptographically secure random string of the given length.
+ * Rejects bytes that would bias the modulo mapping.
  */
-export function secureRandomString(length: number = 12): string {
+export function secureRandomString(length: number = 12, alphabet: string = ALPHANUMERIC): string {
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    const bytes = new Uint8Array(length);
-    crypto.getRandomValues(bytes);
+    const limit = 256 - (256 % alphabet.length);
     let result = '';
-    for (let i = 0; i < length; i++) {
-      result += ALPHANUMERIC[bytes[i] % ALPHANUMERIC.length];
+    while (result.length < length) {
+      const bytes = new Uint8Array(length - result.length);
+      crypto.getRandomValues(bytes);
+      for (const byte of bytes) {
+        if (byte < limit) result += alphabet[byte % alphabet.length];
+        if (result.length === length) break;
+      }
     }
     return result;
   }
@@ -42,7 +48,7 @@ export function generateSessionId(): string {
 }
 
 export function generateRoomCode(): string {
-  return 'ZEN-' + secureRandomString(4).toUpperCase();
+  return 'ZEN-' + secureRandomString(10, ROOM_ALPHABET);
 }
 
 /**
